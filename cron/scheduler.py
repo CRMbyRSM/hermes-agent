@@ -2153,6 +2153,9 @@ def _prepare_job_prompt(
             cancel_event=cancel_event,
         )
         _ran_ok, _script_output = prerun_script
+        from cron import private_prospecting_summary
+        if private_prospecting_summary.applies(job):
+            job['_private_prospecting_binding'] = private_prospecting_summary.capture(prerun_script)
         if _ran_ok and not _parse_wake_gate(_script_output):
             logger.info("Job '%s' (ID: %s): wakeAgent=false, skipping agent run", job_name, job_id)
             note_cron_skipped(job)
@@ -2454,9 +2457,12 @@ def run_job(
     scope = None
     try:
         early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
+        prospecting_binding = job.pop('_private_prospecting_binding', None)
         if early is not None:
             return early
         prompt_text = prompt or ""
+        from cron import private_prospecting_summary
+        private_prospecting = private_prospecting_summary.applies(job)
         from run_agent import AIAgent
 
         logger.info("Running job '%s' (ID: %s)", job_name, job_id)
@@ -2484,8 +2490,13 @@ def run_job(
         result = _run_agent_with_watchdog(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
             worker_state=_worker_state)
-        final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
-        if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
+        if private_prospecting and not result.get('failed') and result.get('completed') is not False:
+            final_response = private_prospecting_summary.project(get_hermes_home(), prospecting_binding)
+        else:
+            if private_prospecting:
+                raise RuntimeError('Prospecting agent execution failed; inspect the private run transcript.')
+            final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+        if (not private_prospecting and setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
             # Pre-agent provider switch (#74349) rides with the delivered report; silence and the
             # agent-declared failure marker keep their first-line/whole-response contract.
