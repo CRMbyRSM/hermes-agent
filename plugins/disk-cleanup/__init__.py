@@ -68,6 +68,21 @@ _pre_call: dict[tuple[str, str], tuple[float, frozenset[str]]] = {}
 _PRE_CALL_TTL_S = 3600.0  # a call whose post hook never fires (blocked) must not leak its entry
 
 
+def _lexically_in_scope(raw: str) -> bool:
+    """Whether a candidate path can be in this plugin's scope (HERMES_HOME or /tmp/hermes-*),
+    decided from the string alone. Hooks must not stat paths outside that scope: a stat on a stalled
+    network mount (NFS ``hard``, autofs) blocks past the pre_tool_call timeout, and the dispatcher
+    then fails every tool call in the process closed. Out-of-scope paths are never tracked anyway."""
+    try:
+        path = os.path.abspath(os.path.expanduser(raw))
+        home = os.path.abspath(str(dg.get_hermes_home()))
+    except Exception:
+        return False
+    if path == home or path.startswith(home.rstrip(os.sep) + os.sep):
+        return True
+    return any(path.startswith(root) for root in ("/tmp/hermes-", "/private/tmp/hermes-"))  # no-tmp: ok — plugin scope
+
+
 def _owner(task_id: str, session_id: str) -> str:
     return task_id or session_id or "default"
 
@@ -86,7 +101,8 @@ def _on_pre_tool_call(tool_name: str = "", args: Optional[dict[str, Any]] = None
         return
     now = time.time()
     try:
-        absent = frozenset(str(p) for p in (Path(s).expanduser() for s in extractor(args)) if not p.exists())
+        absent = frozenset(str(p) for p in (Path(s).expanduser() for s in extractor(args) if _lexically_in_scope(s))
+                           if not p.exists())
     except Exception:
         absent = frozenset()
     with _lock:
@@ -110,6 +126,8 @@ def _on_post_tool_call(tool_name: str = "", args: Optional[dict[str, Any]] = Non
     if not absent:
         return
     for path_str in extractor(args):
+        if not _lexically_in_scope(path_str):
+            continue
         try:
             p = Path(path_str).expanduser()
             created = str(p) in absent and p.exists()

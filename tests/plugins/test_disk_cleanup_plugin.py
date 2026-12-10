@@ -778,3 +778,32 @@ def test_unrelated_file_not_found_on_a_live_home_still_raises(tmp_path, monkeypa
     monkeypatch.setattr(pi.dg, "quick", _vanished)
     with pytest.raises(FileNotFoundError, match="tracked file vanished"):
         pi._handle_slash("quick")
+
+
+
+class TestHooksNeverStatOutOfScopePaths:
+    """A stat on a stalled NFS/autofs mount hung the pre_tool_call hook past its timeout, and the
+    dispatcher then refused every tool call in the gateway process (a whole cron run, 10 Dec 2026)."""
+
+    def test_pre_and_post_hooks_skip_out_of_scope_paths(self, _isolate_env, monkeypatch):
+        pi = _load_plugin_init()
+        seen = []
+        real_exists = Path.exists
+
+        def spy(self, *a, **k):
+            seen.append(str(self))
+            return real_exists(self, *a, **k)
+        monkeypatch.setattr(Path, "exists", spy)
+        inside = _isolate_env / "test_inside.py"
+        cmd = f"grep -r x /mnt/unraid/data/builds/*.md /srv/nfs/file.json; touch {inside}"
+        _run_tool(pi, "terminal", {"command": cmd}, create=lambda: inside.write_text("x"), session_id="s1")
+        assert not any(p.startswith(("/mnt/", "/srv/")) for p in seen), seen
+        assert str(inside) in seen
+
+    def test_lexical_scope(self, _isolate_env):
+        pi = _load_plugin_init()
+        assert pi._lexically_in_scope(str(_isolate_env / "cache" / "x.py"))
+        assert pi._lexically_in_scope("/tmp/hermes-abc/test_x.py")  # no-tmp: ok — scope fixture
+        assert not pi._lexically_in_scope("/mnt/unraid/data/x.md")
+        assert not pi._lexically_in_scope(str(_isolate_env) + "-other/x.py")
+        assert not pi._lexically_in_scope("/tmp/other/x.py")  # no-tmp: ok — scope fixture
